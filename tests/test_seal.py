@@ -523,3 +523,57 @@ def test_manifests_without_visible_files_still_load(repo, capfd, fake_age):
     del manifest["visible"]
     (repo / "tests/acceptance" / MANIFEST).write_text(json.dumps(manifest))
     assert holdout(capfd, "verify", "--key-file", key, "tests/acceptance")[0] == 0
+
+
+def test_rekey_changes_the_keys_without_unsealing(repo, capfd, keys):
+    old_public, old_key = keys("old")
+    new_public, new_key = keys("new")
+    folder = repo / "tests/acceptance"
+    write(folder, {"test_x.py": "def test_x():\n    assert False\n"})
+    command = f"{shlex.quote(sys.executable)} -m pytest -q tests/acceptance"
+    assert seal(capfd, old_public, "--command", command)[0] == 0
+    commit(repo)
+    before = holdout(capfd, "run", "--key-file", old_key, "tests/acceptance")[1].splitlines()[-1]
+    code, out, _ = holdout(
+        capfd, "rekey", "--key-file", old_key, "--recipient", new_public, "tests/acceptance"
+    )
+    assert code == 0
+    assert out == (
+        "holdout: tests/acceptance/holdout.age is now encrypted to 1 key; commit it with "
+        "holdout.json.\nThe old keys still open the earlier copies in git history, so if one "
+        "leaked, the tests are known: write new ones. rekey only changes who can open the bundle "
+        "from now on.\n"
+    )
+    assert listing(folder) == OWN
+    manifest = json.loads((folder / MANIFEST).read_text())
+    assert manifest["recipients"] == [new_public]
+    assert holdout(capfd, "verify", "--key-file", new_key, "tests/acceptance")[0] == 0
+    code, _, err = holdout(capfd, "verify", "--key-file", old_key, "tests/acceptance")
+    assert code == 2
+    assert "the key does not match" in err
+    commit(repo)
+    after = holdout(capfd, "run", "--key-file", new_key, "tests/acceptance")[1].splitlines()[-1]
+    assert after.startswith("Failed, by opaque ID: ")
+    assert after == before
+    assert clean(repo)
+
+
+def test_rekey_changes_nothing_on_errors(repo, capfd, fake_age):
+    public, key = fake_age()
+    _, other = fake_age("other")
+    folder = repo / "tests/acceptance"
+    write(folder, {"test_a.py": "x = 1\n"})
+    assert seal(capfd, public)[0] == 0
+    bundle, manifest = (folder / BUNDLE).read_bytes(), (folder / MANIFEST).read_bytes()
+    rekey = ["rekey", "tests/acceptance", "--recipient", "fake1new"]
+    code, _, err = holdout(capfd, *rekey, "--key-file", other)
+    assert code == 2
+    assert "the key does not match" in err
+    code, _, err = holdout(capfd, *rekey[:-1], "a\nb", "--key-file", key)
+    assert code == 2
+    assert "on one line" in err
+    code, _, err = holdout(capfd, "rekey", "tests/acceptance", "--key-file", key)
+    assert code == 2
+    assert "the following arguments are required: --recipient" in err
+    assert ((folder / BUNDLE).read_bytes(), (folder / MANIFEST).read_bytes()) == (bundle, manifest)
+    assert listing(folder) == OWN

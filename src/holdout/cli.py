@@ -537,6 +537,25 @@ def split(command: str) -> list[str]:
     return words
 
 
+def check_recipients(recipients: list[str]) -> None:
+    if any(not recipient.strip() or not recipient.isprintable() for recipient in recipients):
+        raise Failure("--recipient must be an age public key on one line")
+
+
+def write_bundle(folder: Path, payload: bytes, recipients: list[str]) -> tuple[bytes, str]:
+    """Encrypt `payload` into the folder's bundle: its ciphertext, and age's warnings, if any."""
+    fd, temporary = tempfile.mkstemp(dir=folder, prefix=".holdout-")
+    os.close(fd)
+    try:
+        warnings = encrypt(payload, recipients, Path(temporary))
+        ciphertext = Path(temporary).read_bytes()
+        os.replace(temporary, folder / BUNDLE)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+    return ciphertext, warnings
+
+
 def seal(args: Namespace) -> int:
     top, prefix = repository()
     rel = inside(prefix, args.folder, "folder")
@@ -553,8 +572,7 @@ def seal(args: Namespace) -> int:
         command, directory = old.command, old.directory
     else:
         raise Failure("give the command that runs the tests with --command")
-    if any(not recipient.strip() or not recipient.isprintable() for recipient in recipients):
-        raise Failure("--recipient must be an age public key on one line")
+    check_recipients(recipients)
     words = split(command)
     runner = args.runner
     if runner == "auto":
@@ -588,15 +606,7 @@ def seal(args: Namespace) -> int:
     tracked = git(top, "ls-files", "-z", "--", *paths).stdout
     committed = git(top, "rev-list", "-n", "1", "--all", "--", *paths).stdout
 
-    fd, temporary = tempfile.mkstemp(dir=folder, prefix=".holdout-")
-    os.close(fd)
-    try:
-        warnings = encrypt(pack(files, secrets.token_bytes(16)), recipients, Path(temporary))
-        ciphertext = Path(temporary).read_bytes()
-        os.replace(temporary, folder / BUNDLE)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temporary)
+    ciphertext, warnings = write_bundle(folder, pack(files, secrets.token_bytes(16)), recipients)
     hashes = sorted(digest(file.data) for file in files)
     manifest = Manifest(
         recipients, command, runner, directory, digest(ciphertext), hashes, sorted(visible)
@@ -657,6 +667,34 @@ def unseal(args: Namespace) -> int:
     print(display(f"holdout: unsealed {count(len(files), 'file')} into {args.folder}."))
     seal_again = command_line("seal", args.folder)
     print(display(f"git ignores them there. Run `{seal_again}` when you are done."))
+    return 0
+
+
+def rekey(args: Namespace) -> int:
+    top, prefix = repository()
+    folder = folder_in(top, inside(prefix, args.folder, "folder"))
+    manifest, ciphertext = read_bundle(folder, args.folder)
+    check_recipients(args.recipient)
+    key = read_key(args.key_file)
+    with private() as tmp:
+        salt, files = open_bundle(manifest, ciphertext, key, f"{args.folder}/{BUNDLE}", tmp)
+    # The same files and salt, so the tests keep their opaque IDs; only the keys change.
+    ciphertext, warnings = write_bundle(folder, pack(files, salt), args.recipient)
+    manifest = dataclasses.replace(manifest, recipients=args.recipient, sha256=digest(ciphertext))
+    (folder / MANIFEST).write_bytes(manifest.dump())
+    if warnings:
+        print(display(warnings), file=sys.stderr)
+    keys = count(len(args.recipient), "key")
+    print(
+        display(
+            f"holdout: {args.folder}/{BUNDLE} is now encrypted to {keys}; commit it with "
+            f"{MANIFEST}."
+        )
+    )
+    print(
+        "The old keys still open the earlier copies in git history, so if one leaked, the tests "
+        "are known: write new ones. rekey only changes who can open the bundle from now on."
+    )
     return 0
 
 
@@ -1062,6 +1100,25 @@ def parser() -> argparse.ArgumentParser:
         "whether the command passed. auto (default) picks it from the command",
     )
 
+    key_help = "a file with the age private key, or - to read it from standard input"
+    rekeyer = commands.add_parser(
+        "rekey",
+        help="encrypt sealed tests to other keys, without unsealing them",
+        description="Decrypt the bundle of FOLDER in memory with the current key and encrypt the "
+        "same files to the public keys given, which replace the old ones. No test file is "
+        "written to disk, and the tests keep their opaque IDs. The old keys still open earlier "
+        "copies of the bundle in git history: after a leak, write new tests instead.",
+    )
+    rekeyer.add_argument("folder", help="the sealed folder")
+    rekeyer.add_argument("--key-file", required=True, metavar="PATH", help=key_help)
+    rekeyer.add_argument(
+        "--recipient",
+        action="append",
+        required=True,
+        metavar="PUBLIC_KEY",
+        help="an age public key to encrypt to (repeatable; replaces the current keys)",
+    )
+
     unsealer = commands.add_parser(
         "unseal",
         help="decrypt sealed tests back into their folder",
@@ -1069,7 +1126,6 @@ def parser() -> argparse.ArgumentParser:
         "and seal again.",
     )
     unsealer.add_argument("folder", help="the sealed folder")
-    key_help = "a file with the age private key, or - to read it from standard input"
     unsealer.add_argument("--key-file", required=True, metavar="PATH", help=key_help)
 
     runner = commands.add_parser(
@@ -1133,7 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
     github = getattr(args, "github", False)
     previous = signal.signal(signal.SIGTERM, stop)
     try:
-        return {"seal": seal, "unseal": unseal, "run": run, "verify": verify}[args.action](args)
+        actions = {"seal": seal, "rekey": rekey, "unseal": unseal, "run": run, "verify": verify}
+        return actions[args.action](args)
     except Failure as exc:
         with verbatim(github, sys.stderr):
             print(f"holdout: {display(str(exc))}", file=sys.stderr)

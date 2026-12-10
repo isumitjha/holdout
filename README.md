@@ -134,6 +134,7 @@ holdout reads the results of each test from a JUnit XML report that it asks the 
 
 ```sh
 holdout seal FOLDER [--recipient KEY]... [--command CMD] [--share FRACTION] [--runner auto|pytest|vitest|other]
+holdout rekey FOLDER --key-file PATH --recipient KEY...
 holdout unseal FOLDER --key-file PATH
 holdout run FOLDER --key-file PATH [--base COMMIT] [--link PATH]... [--timeout SECONDS] [--github]
             [--allow-forks]
@@ -141,6 +142,7 @@ holdout verify FOLDER [--key-file PATH]
 ```
 
 - `seal` encrypts the folder's files and removes them, or with `--share` a random part of its test files. Sealing a folder again keeps its keys, command and visible files unless you give new keys or a new command, so editing the tests is `holdout unseal`, edit, `holdout seal`; `--share` only applies the first time. More than one `--recipient` lets each of them decrypt; age does not mix post-quantum and older keys in one file.
+- `rekey` decrypts the bundle in memory with the current key and encrypts the same files to the public keys given, which replace the old ones. No test file is written to disk, and the tests keep their IDs. To replace CI's key without failing runs in between, rekey to the old and the new key, update the secret once that is merged, then rekey to the new key alone. A key that leaked still opens every earlier copy of the bundle, the ones in git history included, so after a leak write new hidden tests: rekey only changes who can open the bundle from now on.
 - `unseal` decrypts the files back into the folder. It writes the folder's `.gitignore` again first, in case a change removed or edited it, so that git ignores them there, and it never overwrites a test file.
 - `run` does what the action does, from a working copy: it runs the committed code, so commit your changes first. A key file on your machine can be read by the code the tests run, so only run code you trust this way.
 - `verify` checks that `holdout.age` matches `holdout.json`, that the folder's `.gitignore` is the one holdout wrote, that the folder holds nothing else but the visible files, and that no file tracked by git has the content of a sealed file. With `--key-file`, it also decrypts the bundle and checks each file. It exits 0 if all is well, 1 if not, and 2 if it cannot tell.
@@ -189,7 +191,6 @@ holdout implements no cryptography. Python's standard library has none of the pa
 
 ## Roadmap
 
-- Change the keys a folder is sealed to without unsealing its files to disk.
 - Count each test for Jest and `go test`.
 
 ## Development
