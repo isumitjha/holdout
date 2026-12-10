@@ -122,18 +122,20 @@ The counts and IDs also go to the job summary, and a failure adds an annotation 
 
 ## Runners
 
-holdout reads the results of each test from a JUnit XML report that it asks the runner to write into its private folder:
+holdout reads the results of each test from a report that it asks the runner to write into its private folder:
 
 - **pytest** (`--junitxml`): failures and errors count as failed.
 - **Vitest** (`--reporter=junit`, plus `--no-cache`, so that Vitest keeps no list of test files in `node_modules/.vite`).
-- **other**, for any other command, such as Jest or `go test`: only its exit code, so CI shows "The hidden tests pass" or "fail".
+- **Jest** (`--json --outputFile`): a test file that fails to load counts as one failed test.
+- **go** for `go test` (`-json`, whose events go to the report instead of the log): subtests count on their own, and a package that does not build counts as one failed test.
+- **other**, for any other command: only its exit code, so CI shows "The hidden tests pass" or "fail".
 
 `holdout seal` picks the runner from the command; `--runner` overrides it.
 
 ## Commands
 
 ```sh
-holdout seal FOLDER [--recipient KEY]... [--command CMD] [--share FRACTION] [--runner auto|pytest|vitest|other]
+holdout seal FOLDER [--recipient KEY]... [--command CMD] [--share FRACTION] [--runner auto|pytest|vitest|jest|go|other]
 holdout rekey FOLDER --key-file PATH --recipient KEY...
 holdout unseal FOLDER --key-file PATH
 holdout run FOLDER --key-file PATH [--base COMMIT] [--link PATH]... [--timeout SECONDS] [--github]
@@ -182,16 +184,12 @@ holdout implements no cryptography. Python's standard library has none of the pa
 
 ## Limits
 
-- Per-test counts only for pytest and Vitest; other runners report pass or fail as a whole.
+- Per-test counts for pytest, Vitest, Jest and `go test` only; other commands report pass or fail as a whole.
 - The tests run against the committed code in a fresh checkout: untracked files, build output and submodules are missing unless `link` adds them. Linked folders are the job's own: what the tests' tools write into them, such as `node_modules/.cache`, stays there after the step, so do not cache or upload them afterwards.
 - The test command gets the job's environment, apart from the runner's file variables. A reporter that the environment turns on, such as an upload to a test analytics service, would send the hidden tests' names there: set such variables only for other steps.
 - The hidden tests run with the pull request's code and test setup, so a change written to cheat can still find a way; see [Trust model](#trust-model).
 - When a hidden test is flaky, a change can fail without a reason its author can see. The opaque IDs help a maintainer spot it.
 - Sealing the folder again gives every test a new ID.
-
-## Roadmap
-
-- Count each test for Jest and `go test`.
 
 ## Development
 

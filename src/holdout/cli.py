@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import posixpath
@@ -45,7 +46,7 @@ IGNORE_TEXT = (
     f"{IGNORE_FIRST_LINE}\n# so that tests unsealed here cannot be added to git by mistake.\n*\n"
     + "".join(f"!/{name}\n" for name in OWN_FILES)
 )
-RUNNERS = ("pytest", "vitest", "other")
+RUNNERS = ("pytest", "vitest", "jest", "go", "other")
 STATES = ("skipped", "passed", "failed")
 # Names of test files for pytest, Jest, Vitest and go test.
 TEST_FILE = re.compile(r"test_.*\.py|.*_test\.(?:py|go)|.*\.(?:test|spec)\.[cm]?[jt]sx?")
@@ -521,10 +522,12 @@ def note(folder: str) -> str:
 
 
 def runner_of(words: list[str]) -> str:
-    names = {PurePosixPath(word).name for word in words}
-    if names & {"pytest", "py.test"}:
+    names = [PurePosixPath(word).name for word in words]
+    if {"pytest", "py.test"} & set(names):
         return "pytest"
-    return "vitest" if "vitest" in names else "other"
+    if ("go", "test") in itertools.pairwise(names):
+        return "go"
+    return next((name for name in ("vitest", "jest") if name in names), "other")
 
 
 def split(command: str) -> list[str]:
@@ -736,32 +739,36 @@ def link(repo: Path, root: Path, path: str) -> None:
 
 
 def report_args(runner: str, report: Path) -> list[str]:
-    """Arguments that make the test runner write a JUnit XML report to `report`."""
+    """Arguments that make the test runner write its results to `report` (for go test, the
+    results go to standard output, which goes to `report`)."""
     if runner == "pytest":
         return [f"--junitxml={report}"]
     if runner == "vitest":
         # --no-cache: Vitest would keep the names of the test files in node_modules/.vite.
         return ["--reporter=junit", f"--outputFile.junit={report}", "--no-cache"]
-    return []
+    if runner == "jest":
+        return ["--json", f"--outputFile={report}"]
+    return ["-json"] if runner == "go" else []
 
 
-def execute(argv: list[str], cwd: Path, tmp: Path, timeout: int) -> int | None:
-    """The exit status of `argv`, or None if it took longer than `timeout` seconds. Its output
-    goes nowhere, and temporary files it makes go to `tmp`."""
+def execute(argv: list[str], cwd: Path, tmp: Path, timeout: int, output: Path | None) -> int | None:
+    """The exit status of `argv`, or None if it took longer than `timeout` seconds. Its standard
+    output goes to `output` or nowhere, its errors nowhere, and temporary files it makes to `tmp`."""
     env = {name: value for name, value in os.environ.items() if name not in RUNNER_FILES}
     env |= {"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp)}
     # Go keeps compiled tests in its build cache, which actions/setup-go saves after the job.
     env["GOCACHE"] = str(tmp / "go-build")
     try:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with open(output or os.devnull, "wb") as stdout:
+            process = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     except OSError as exc:
         raise Failure(f"could not run {argv[0]}: {exc.strerror or exc}") from exc
     try:
@@ -804,15 +811,60 @@ def junit_cases(data: bytes) -> list[tuple[str, str]]:
     return [(state, name) for state, name in cases]
 
 
-def testcases(report: Path, salt: bytes) -> list[tuple[str, str]] | None:
+def jest_cases(data: bytes, checkout: Path) -> list[tuple[str, str]]:
+    cases = []
+    for suite in json.loads(data)["testResults"]:
+        # Jest names files by their absolute path, which holds the random name of the checkout.
+        path = os.path.relpath(suite["name"], checkout)
+        results = suite["assertionResults"]
+        if not results and suite["status"] == "failed":  # the file did not load
+            cases.append(("failed", path))
+        for result in results:
+            state = {"passed": "passed", "failed": "failed"}.get(result["status"], "skipped")
+            title = " > ".join([*result["ancestorTitles"], result["title"]])
+            cases.append((state, f"{path}\0{title}"))
+    return cases
+
+
+def go_cases(data: bytes) -> list[tuple[str, str]]:
+    """Cases from the events of `go test -json`. A package that fails with no failed test, as
+    when it does not build, counts as one failed case."""
+    states = {"pass": "passed", "fail": "failed", "skip": "skipped"}
+    cases, failed, broken = [], set(), []
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):  # go test also prints lines that are not events
+            continue
+        action, package, test = event.get("Action"), event.get("Package"), event.get("Test")
+        if action in states and test:
+            cases.append((states[action], f"{package}\0{test}"))
+            if action == "fail":
+                failed.add(package)
+        elif action == "fail" and package:
+            broken.append(package)
+    return cases + [("failed", package) for package in broken if package not in failed]
+
+
+def testcases(
+    runner: str, report: Path, salt: bytes, checkout: Path
+) -> list[tuple[str, str]] | None:
     """("passed", "failed" or "skipped", opaque ID) for each test case in the runner's report, or
     None if there is no readable report. The ID is keyed with a salt from the bundle, so it says
     nothing about the test without the key."""
     try:
         if not stat.S_ISREG(report.lstat().st_mode) or report.stat().st_size > MAX_REPORT:
             return None
-        cases = junit_cases(report.read_bytes())
-    except (OSError, ValueError, LookupError, expat.ExpatError):
+        data = report.read_bytes()
+        if runner == "jest":
+            cases = jest_cases(data, checkout)
+        elif runner == "go":
+            cases = go_cases(data)
+        else:
+            cases = junit_cases(data)
+    except (OSError, ValueError, KeyError, TypeError, LookupError, expat.ExpatError):
         return None
     # One state per test, the worst: pytest reports a test that fails and then errors in its
     # teardown twice.
@@ -825,7 +877,9 @@ def testcases(report: Path, salt: bytes) -> list[tuple[str, str]] | None:
     ]
 
 
-def outcome(runner: str, status: int | None, report: Path, salt: bytes, timeout: int) -> Outcome:
+def outcome(
+    runner: str, status: int | None, report: Path, salt: bytes, timeout: int, checkout: Path
+) -> Outcome:
     if status is None:
         raise Failure(f"the hidden tests took longer than {timeout} s and were stopped")
     if status < 0:
@@ -834,7 +888,7 @@ def outcome(runner: str, status: int | None, report: Path, salt: bytes, timeout:
         if status:
             return Outcome(1, "failed", f"The hidden tests fail (exit {status}).", {}, [])
         return Outcome(0, "passed", "The hidden tests pass.", {}, [])
-    cases = testcases(report, salt)
+    cases = testcases(runner, report, salt, checkout)
     if cases is None:
         raise Failure(f"the test command exited with {status} and wrote no test report")
     counts = {
@@ -953,11 +1007,12 @@ def run(args: Namespace) -> int:
             cwd = checkout / manifest.directory
             if not cwd.is_dir():
                 raise Failure(f"the folder {manifest.directory} for the test command is missing")
-            report = tmp / "report.xml"
+            report = tmp / "report"
             (tmp / "tmp").mkdir()
             argv += report_args(manifest.runner, report)
-            status = execute(argv, cwd, tmp / "tmp", args.timeout)
-            found = outcome(manifest.runner, status, report, salt, args.timeout)
+            output = report if manifest.runner == "go" else None
+            status = execute(argv, cwd, tmp / "tmp", args.timeout, output)
+            found = outcome(manifest.runner, status, report, salt, args.timeout, checkout)
     publish(found, args.github)
     return found.status
 
@@ -1096,7 +1151,7 @@ def parser() -> argparse.ArgumentParser:
         "--runner",
         choices=("auto", *RUNNERS),
         default="auto",
-        help="how holdout counts the results: pytest and vitest report each test, other only "
+        help="how holdout counts the results: pytest, vitest, jest and go report each test, other only "
         "whether the command passed. auto (default) picks it from the command",
     )
 
