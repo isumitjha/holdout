@@ -47,6 +47,8 @@ IGNORE_TEXT = (
 )
 RUNNERS = ("pytest", "vitest", "other")
 STATES = ("skipped", "passed", "failed")
+# Names of test files for pytest, Jest, Vitest and go test.
+TEST_FILE = re.compile(r"test_.*\.py|.*_test\.(?:py|go)|.*\.(?:test|spec)\.[cm]?[jt]sx?")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # Files the runner reads back after a step: outputs, environment, job summary. The test command
 # never learns where they are, so neither a test nor a reporter (Vitest's github-actions reporter
@@ -73,6 +75,7 @@ class Manifest:
     directory: str  # where the command runs, from the top of the repository
     sha256: str  # of the bundle
     files: list[str]  # SHA-256 of each sealed file, sorted
+    visible: list[str] = dataclasses.field(default_factory=list)  # files left in the folder
 
     def dump(self) -> bytes:
         return (json.dumps({"holdout": 1, **dataclasses.asdict(self)}, indent=2) + "\n").encode()
@@ -204,7 +207,8 @@ def load_manifest(data: bytes, name: str) -> Manifest:
     try:
         fields = json.loads(data)
         found = Manifest(
-            **{field.name: fields[field.name] for field in dataclasses.fields(Manifest)}
+            **{field.name: fields[field.name] for field in dataclasses.fields(Manifest)[:-1]},
+            visible=fields.get("visible", []),  # not in manifests of holdout 0.1
         )
     except (ValueError, TypeError, KeyError) as exc:
         raise Failure(f"{name} is not a holdout manifest") from exc
@@ -225,6 +229,8 @@ def load_manifest(data: bytes, name: str) -> Manifest:
         and SHA256.fullmatch(found.sha256) is not None
         and isinstance(found.files, list)
         and all(isinstance(sha, str) and SHA256.fullmatch(sha) for sha in found.files)
+        and isinstance(found.visible, list)
+        and all(plain_path(path) and "\n" not in path for path in found.visible)
     )
     if not valid:
         raise Failure(f"{name} is not a holdout manifest")
@@ -241,19 +247,23 @@ def read_bundle(folder: Path, name: str) -> tuple[Manifest, bytes]:
     return load_manifest(data, f"{name}/{MANIFEST}"), ciphertext
 
 
-def sealed_path(path: object) -> str:
-    """`path` from a bundle, if it is a plain relative path that is not one of holdout's files."""
+def plain_path(path: object) -> bool:
+    """Whether `path` is a plain relative path inside a sealed folder, not one of holdout's."""
     parts = PurePosixPath(path).parts if isinstance(path, str) else ()
-    if (
-        not isinstance(path, str)
-        or not parts
-        or path != "/".join(parts)
-        or "\0" in path
-        or not plain(parts)
-        or path in OWN_FILES
-    ):
+    return (
+        isinstance(path, str)
+        and bool(parts)
+        and path == "/".join(parts)
+        and "\0" not in path
+        and plain(parts)
+        and path not in OWN_FILES
+    )
+
+
+def sealed_path(path: object) -> str:
+    if not plain_path(path):
         raise Failure("the bundle holds an invalid path")  # not shown: it names a hidden file
-    return path
+    return str(path)
 
 
 def pack(files: list[File], salt: bytes) -> bytes:
@@ -483,6 +493,20 @@ def command_line(action: str, folder: str) -> str:
     return f"holdout {action} {'-- ' if folder.startswith('-') else ''}{shlex.quote(folder)}"
 
 
+def ignore_text(visible: list[str]) -> str:
+    """The sealed folder's .gitignore: everything but holdout's own files and `visible`, with the
+    folders on the way to them."""
+    keep = set(visible)
+    for path in visible:
+        parts = path.split("/")
+        keep |= {"/".join(parts[:end]) + "/" for end in range(1, len(parts))}
+    rules = []
+    for path in sorted(keep):
+        path = re.sub(r"([\\*?\[])", r"\\\1", path)  # a name, not a pattern
+        rules.append(f"!/{path[:-1]}\\ \n" if path.endswith(" ") else f"!/{path}\n")
+    return IGNORE_TEXT + "".join(rules)
+
+
 def note(folder: str) -> str:
     return (
         "# Sealed tests\n\n"
@@ -542,7 +566,20 @@ def seal(args: Namespace) -> int:
         raise Failure(
             f"{args.folder}/{IGNORE} was not written by holdout; move its rules up a folder"
         )
-    files = collect(folder)
+    visible = set(old.visible) if old else set()
+    files = [file for file in collect(folder) if file.path not in visible]
+    if args.share is not None:
+        if old:
+            raise Failure("--share only applies the first time a folder is sealed")
+        tests = [file for file in files if TEST_FILE.fullmatch(PurePosixPath(file.path).name)]
+        if not tests:
+            raise Failure(f"{args.folder} has no test files to choose from")
+        picked = secrets.SystemRandom().sample(tests, max(1, round(len(tests) * args.share)))
+        chosen = {file.path for file in picked}
+        visible = {file.path for file in files} - chosen
+        if any("\n" in path for path in visible):
+            raise Failure("a file that stays visible has a line break in its name")
+        files = [file for file in files if file.path in chosen]
     if not files:
         raise Failure(f"{args.folder} has no files to seal")
 
@@ -561,10 +598,12 @@ def seal(args: Namespace) -> int:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
     hashes = sorted(digest(file.data) for file in files)
-    manifest = Manifest(recipients, command, runner, directory, digest(ciphertext), hashes)
+    manifest = Manifest(
+        recipients, command, runner, directory, digest(ciphertext), hashes, sorted(visible)
+    )
     (folder / MANIFEST).write_bytes(manifest.dump())
     (folder / NOTE).write_text(note(rel))
-    write_ignore(folder, IGNORE_TEXT)
+    write_ignore(folder, ignore_text(manifest.visible))
 
     for file in files:
         (folder / file.path).unlink()
@@ -581,6 +620,8 @@ def seal(args: Namespace) -> int:
         print(display(warnings), file=sys.stderr)
     sealed = count(len(files), "file")
     print(display(f"holdout: sealed {sealed} into {args.folder}/{BUNDLE} and removed them."))
+    if visible:
+        print(display(f"{count(len(visible), 'file')} stay visible, as listed in {MANIFEST}."))
     if committed:
         print(
             "holdout: some of them are in git history, where anyone with the repository can read "
@@ -610,7 +651,7 @@ def unseal(args: Namespace) -> int:
         there = count(len(existing), "file")
         raise Failure(f"{args.folder} already has {there} of the bundle; move them first")
     # Before any test is written: a change may have removed or edited the .gitignore.
-    write_ignore(folder, IGNORE_TEXT)
+    write_ignore(folder, ignore_text(manifest.visible))
     for file in files:
         write(place(folder, file.path), file.data, file.executable)
     print(display(f"holdout: unsealed {count(len(files), 'file')} into {args.folder}."))
@@ -797,15 +838,30 @@ def publish(found: Outcome, github: bool) -> None:
             file.write("\n".join(text))
 
 
-def put(checkout: Path, rel: str, files: list[File]) -> None:
-    """Make `rel` in `checkout` hold the sealed files and nothing else, such as a conftest.py the
-    change added there."""
+def supports(folder: Path, visible: list[str]) -> Generator[File]:
+    """The visible files in `folder` that are not tests, such as a conftest.py."""
+    for path in visible:
+        found = folder / path
+        if (
+            not TEST_FILE.fullmatch(found.name)
+            and found.parent.resolve().is_relative_to(folder.resolve())
+            and found.is_file()
+            and not found.is_symlink()
+        ):
+            yield File(path, found.read_bytes(), os.access(found, os.X_OK))
+
+
+def put(checkout: Path, rel: str, files: list[File], visible: list[str]) -> None:
+    """Make `rel` in `checkout` hold the sealed files, the visible files that are not tests, such
+    as a conftest.py, and nothing else: not a conftest.py the change added there, nor the visible
+    tests, which are not hidden and need not be counted."""
     folder = checkout / rel
     try:
         if os.path.lexists(folder):
             if not folder.parent.resolve().is_relative_to(checkout.resolve()):
                 raise Failure("leads out of the checkout")
             if folder.is_dir() and not folder.is_symlink():
+                files = [*files, *supports(folder, visible)]
                 shutil.rmtree(folder)
             else:
                 folder.unlink()
@@ -853,7 +909,7 @@ def run(args: Namespace) -> int:
     with private() as tmp:
         salt, files = open_bundle(manifest, bundle, key, name, tmp)
         with worktree(top, tmp / "checkout") as checkout:
-            put(checkout, rel, files)
+            put(checkout, rel, files, manifest.visible)
             for path in links:
                 link(top, checkout, path)
             cwd = checkout / manifest.directory
@@ -868,11 +924,12 @@ def run(args: Namespace) -> int:
     return found.status
 
 
-def loose_files(folder: Path) -> int:
-    """How many files in `folder` are not holdout's own."""
+def loose_files(folder: Path, visible: list[str]) -> int:
+    """How many files in `folder` are neither holdout's own nor meant to stay visible."""
+    keep = {*OWN_FILES, *visible}
     total = 0
     for root, _, names in os.walk(folder):
-        total += sum(not (root == str(folder) and name in OWN_FILES) for name in names)
+        total += sum(Path(root, name).relative_to(folder).as_posix() not in keep for name in names)
     return total
 
 
@@ -902,10 +959,10 @@ def verify(args: Namespace) -> int:
             raise Mismatch(f"{BUNDLE} does not match the SHA-256 in {MANIFEST}")
     except Mismatch as exc:
         problems.append(str(exc))
-    ignore = folder / IGNORE
-    if ignore.is_symlink() or not ignore.is_file() or ignore.read_bytes() != IGNORE_TEXT.encode():
+    ignore, expected = folder / IGNORE, ignore_text(manifest.visible).encode()
+    if ignore.is_symlink() or not ignore.is_file() or ignore.read_bytes() != expected:
         problems.append(f"{IGNORE} is missing or changed, so unsealed tests could be committed")
-    if loose := loose_files(folder):
+    if loose := loose_files(folder, manifest.visible):
         problems.append(f"{count(loose, 'file')} besides the sealed bundle: seal or delete them")
     problems += [
         f"{path} is tracked by git and has the content of a sealed file"
@@ -934,6 +991,16 @@ def positive(text: str) -> int:
         number = 0
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a whole number above 0, got {text!r}")
+    return number
+
+
+def share(text: str) -> float:
+    try:
+        number = float(text)
+    except ValueError:
+        number = 0.0
+    if not 0 < number <= 1:
+        raise argparse.ArgumentTypeError(f"expected a number above 0 and at most 1, got {text!r}")
     return number
 
 
@@ -979,6 +1046,13 @@ def parser() -> argparse.ArgumentParser:
         help="the command that runs the tests, from the current folder, such as 'pytest -q "
         "tests/acceptance'. Split into words like a shell would, but never run by one (default: "
         "the command the folder was sealed with before)",
+    )
+    sealer.add_argument(
+        "--share",
+        type=share,
+        metavar="FRACTION",
+        help="seal a random share of the test files, such as 0.3, and leave the rest of the "
+        "folder where it is, visible. Only when the folder is sealed for the first time",
     )
     sealer.add_argument(
         "--runner",

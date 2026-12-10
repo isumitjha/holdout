@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,7 @@ def test_seal_and_unseal_round_trip(repo, capfd, keys):
         "files": sorted(
             digest(data if isinstance(data, bytes) else data.encode()) for data in TESTS.values()
         ),
+        "visible": [],
     }
     assert (folder / ".gitignore").read_text() == IGNORE_TEXT
     assert "holdout unseal tests/acceptance" in (folder / NOTE).read_text()
@@ -430,3 +432,94 @@ def test_verify_reports_a_changed_gitignore(repo, capfd, fake_age):
     code, out, _ = holdout(capfd, "verify", "tests/acceptance")
     assert code == 1
     assert ".gitignore is missing or changed" in out
+
+
+SPLIT = {
+    **{f"test_{n}.py": f"def test_{n}(two):\n    assert two == 2\n" for n in range(4)},
+    "conftest.py": "import pytest\n\n\n@pytest.fixture\ndef two():\n    return 2\n",
+    "data [1].json": "{}\n",
+}
+
+
+def test_share_seals_a_random_part_of_the_tests_and_leaves_the_rest(repo, capfd, keys):
+    recipient, key = keys()
+    folder = repo / "tests/acceptance"
+    write(folder, SPLIT)
+    code, out, _ = seal(capfd, recipient, "--share", "0.5")
+    assert code == 0
+    assert "sealed 2 files" in out
+    assert "4 files stay visible, as listed in holdout.json." in out
+    manifest = json.loads((folder / MANIFEST).read_text())
+    visible = manifest["visible"]
+    assert len(visible) == 4
+    assert {"conftest.py", "data [1].json"} < set(visible)
+    assert listing(folder) == OWN | set(visible)
+    # The visible files can be committed; nothing else in the folder can.
+    git(repo, "add", "-A")
+    added = git(repo, "diff", "--cached", "--name-only", "--", "tests/acceptance").splitlines()
+    assert sorted(added) == sorted(f"tests/acceptance/{name}" for name in OWN | set(visible))
+    commit(repo)
+    assert holdout(capfd, "verify", "tests/acceptance")[0] == 0
+    # Sealed again after unsealing, the same files stay visible.
+    ignore = (folder / ".gitignore").read_text()
+    assert holdout(capfd, "unseal", "--key-file", key, "tests/acceptance")[0] == 0
+    assert (folder / ".gitignore").read_text() == ignore
+    assert listing(folder) == OWN | set(SPLIT)
+    code, out, _ = holdout(capfd, "seal", "tests/acceptance")
+    assert code == 0
+    assert "sealed 2 files" in out
+    assert json.loads((folder / MANIFEST).read_text())["visible"] == visible
+    assert listing(folder) == OWN | set(visible)
+
+
+def test_only_the_sealed_share_runs_with_the_visible_support_files(repo, capfd, fake_age):
+    recipient, key = fake_age()
+    write(repo / "tests/acceptance", SPLIT)
+    command = f"{shlex.quote(sys.executable)} -m pytest -q tests"
+    assert seal(capfd, recipient, "--share", "0.5", "--command", command)[0] == 0
+    commit(repo)
+    code, out, _ = holdout(capfd, "run", "--key-file", key, "tests/acceptance")
+    assert code == 0
+    assert out.endswith("holdout: Hidden tests: 2 passed, 0 failed, 0 skipped.\n")
+    assert clean(repo)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--share", "0"], "expected a number above 0 and at most 1, got '0'"),
+        (["--share", "1.5"], "expected a number above 0 and at most 1"),
+        (["--share", "half"], "expected a number above 0 and at most 1"),
+    ],
+)
+def test_share_must_be_a_fraction(repo, capfd, fake_age, args, message):
+    recipient, _ = fake_age()
+    write(repo / "tests/acceptance", SPLIT)
+    code, _, err = seal(capfd, recipient, *args)
+    assert code == 2
+    assert message in err
+    assert listing(repo / "tests/acceptance") == set(SPLIT)
+
+
+def test_share_needs_test_files_and_a_first_seal(repo, capfd, fake_age):
+    recipient, _ = fake_age()
+    write(repo / "tests/acceptance", {"conftest.py": "x = 1\n"})
+    code, _, err = seal(capfd, recipient, "--share", "0.5")
+    assert code == 2
+    assert "tests/acceptance has no test files to choose from" in err
+    write(repo / "tests/acceptance", SPLIT)
+    assert seal(capfd, recipient)[0] == 0
+    write(repo / "tests/acceptance", {"test_new.py": "x = 1\n"})
+    code, _, err = seal(capfd, recipient, "--share", "0.5")
+    assert code == 2
+    assert "--share only applies the first time a folder is sealed" in err
+
+
+def test_manifests_without_visible_files_still_load(repo, capfd, fake_age):
+    recipient, key = fake_age()
+    write(repo / "tests/acceptance", {"test_a.py": "x = 1\n"})
+    assert seal(capfd, recipient)[0] == 0
+    manifest = json.loads((repo / "tests/acceptance" / MANIFEST).read_text())
+    del manifest["visible"]
+    (repo / "tests/acceptance" / MANIFEST).write_text(json.dumps(manifest))
+    assert holdout(capfd, "verify", "--key-file", key, "tests/acceptance")[0] == 0

@@ -7,7 +7,7 @@ Coding agents make tests pass by changing the tests, or by special-casing the in
 
 `holdout` encrypts a folder of acceptance tests with [age](https://age-encryption.org) to a key that only CI holds, and leaves the ciphertext in the repository. Its GitHub Action decrypts them into a temporary checkout inside the job, runs them, and reports only how many passed, with an opaque ID for each test that failed: no test names, assertion messages, output, tracebacks or file paths, in the log, annotations, job summary or files. Whoever wrote the change, person or agent, learns whether the hidden tests pass and nothing else.
 
-Seal some of your acceptance tests, not all of them. In ImpossibleBench, hiding every test also lowered the scores of models that did not cheat: they had nothing to check their work against.
+Seal some of your acceptance tests, not all of them. In ImpossibleBench, hiding every test also lowered the scores of models that did not cheat: they had nothing to check their work against. `holdout seal --share` picks the part to hide at random.
 
 ## Usage
 
@@ -35,7 +35,9 @@ git add tests/acceptance && git commit -m "Seal the acceptance tests"
 | `holdout.age` | The files, encrypted to the public keys given |
 | `holdout.json` | The public keys, the test command, the folder it runs in and its runner, and a SHA-256 of `holdout.age` and of each file |
 | `HOLDOUT.md` | A short note saying what the folder is |
-| `.gitignore` | Ignores everything else in the folder, so that tests unsealed there are not committed by mistake |
+| `.gitignore` | Ignores everything else in the folder but the files that stay visible (see `--share` below), so that tests unsealed there are not committed by mistake |
+
+To hide only part of the folder, give a share of its test files: `--share 0.3` seals a random 30% of them and leaves everything else where it is, visible. Files that are not tests, such as `conftest.py` and fixtures, always stay, so the visible tests still run on their own; `holdout.json` lists what stays, and its `.gitignore` lets those files be committed as usual. In CI, only the sealed tests run, next to the visible files that are not tests; those are the pull request's own, like the rest of its test setup (see [Trust model](#trust-model)).
 
 The command runs from the folder you sealed in, here the top of the repository, and is split into words like a shell would, but never run by one. If the files were committed before, they are still in git history, where anyone with the repository can read them; `holdout seal` says so. Write new tests, or remove them from the history before you publish it.
 
@@ -131,17 +133,17 @@ holdout reads the results of each test from a JUnit XML report that it asks the 
 ## Commands
 
 ```sh
-holdout seal FOLDER [--recipient KEY]... [--command CMD] [--runner auto|pytest|vitest|other]
+holdout seal FOLDER [--recipient KEY]... [--command CMD] [--share FRACTION] [--runner auto|pytest|vitest|other]
 holdout unseal FOLDER --key-file PATH
 holdout run FOLDER --key-file PATH [--base COMMIT] [--link PATH]... [--timeout SECONDS] [--github]
             [--allow-forks]
 holdout verify FOLDER [--key-file PATH]
 ```
 
-- `seal` encrypts the folder's files and removes them. Sealing a folder again keeps its keys and command unless you give new ones, so editing the tests is `holdout unseal`, edit, `holdout seal`. More than one `--recipient` lets each of them decrypt; age does not mix post-quantum and older keys in one file.
+- `seal` encrypts the folder's files and removes them, or with `--share` a random part of its test files. Sealing a folder again keeps its keys, command and visible files unless you give new keys or a new command, so editing the tests is `holdout unseal`, edit, `holdout seal`; `--share` only applies the first time. More than one `--recipient` lets each of them decrypt; age does not mix post-quantum and older keys in one file.
 - `unseal` decrypts the files back into the folder. It writes the folder's `.gitignore` again first, in case a change removed or edited it, so that git ignores them there, and it never overwrites a test file.
 - `run` does what the action does, from a working copy: it runs the committed code, so commit your changes first. A key file on your machine can be read by the code the tests run, so only run code you trust this way.
-- `verify` checks that `holdout.age` matches `holdout.json`, that the folder's `.gitignore` is the one holdout wrote, that the folder holds nothing else, and that no file tracked by git has the content of a sealed file. With `--key-file`, it also decrypts the bundle and checks each file. It exits 0 if all is well, 1 if not, and 2 if it cannot tell.
+- `verify` checks that `holdout.age` matches `holdout.json`, that the folder's `.gitignore` is the one holdout wrote, that the folder holds nothing else but the visible files, and that no file tracked by git has the content of a sealed file. With `--key-file`, it also decrypts the bundle and checks each file. It exits 0 if all is well, 1 if not, and 2 if it cannot tell.
 
 `--key-file -` reads the key from standard input. There is no option or environment variable that takes the key itself, so it never ends up in shell history or a process list.
 
@@ -149,7 +151,7 @@ holdout verify FOLDER [--key-file PATH]
 
 1. `holdout run` reads `holdout.json` and `holdout.age` from the base commit, and stops if the checkout has other ones, or reads them from the working tree without `--base`. It checks the bundle against the SHA-256 in the manifest.
 2. It decrypts the bundle with `age`, which reads the key from its standard input, into memory, and checks each file against its hash.
-3. It checks out the commit into a temporary git worktree, in a new folder that only its user can open, and replaces the sealed folder there with the sealed files, so that files a change adds to that folder, such as a `conftest.py`, are not there when the tests run. It never writes through a symlink that leads out of the checkout.
+3. It checks out the commit into a temporary git worktree, in a new folder that only its user can open, and replaces the sealed folder there with the sealed files and the visible files that are not tests, so that visible tests, and files a change adds to that folder, such as a `conftest.py`, are not there when the tests run. It never writes through a symlink that leads out of the checkout.
 4. It runs the command there, with its output going nowhere, temporary files (`TMPDIR`) and Go's build cache in the private folder, and without the variables that point at the runner's output, environment and job summary files: Vitest's `github-actions` reporter, for one, writes failures to the job summary on its own. The whole process group is stopped when the command ends or times out.
 5. It counts the test cases in the report and deletes the private folder with the checkout, the report, and everything the tests wrote there, such as coverage data, caches and junit files. Then it prints the counts.
 
@@ -187,7 +189,6 @@ holdout implements no cryptography. Python's standard library has none of the pa
 
 ## Roadmap
 
-- Seal a random share of a folder's test files and leave the rest visible, so that the author of a change still has tests to check it against.
 - Change the keys a folder is sealed to without unsealing its files to disk.
 - Count each test for Jest and `go test`.
 
