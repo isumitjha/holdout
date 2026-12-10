@@ -435,8 +435,11 @@ def test_unexpected_errors_print_no_traceback(repo, capfd, fake_age, monkeypatch
         ("/venv/bin/py.test", "pytest"),
         ("npx vitest run", "vitest"),
         ("node_modules/.bin/vitest run", "vitest"),
-        ("npx jest", "other"),
-        ("go test ./...", "other"),
+        ("npx jest --ci", "jest"),
+        ("go test ./...", "go"),
+        ("/usr/local/go/bin/go test -race ./...", "go"),
+        ("go vet ./...", "other"),
+        ("make test", "other"),
     ],
 )
 def test_the_runner_is_picked_from_the_command(command, runner):
@@ -584,3 +587,57 @@ def test_github_mode_errors_are_printed_with_workflow_commands_stopped(repo, cap
         == "holdout: the key is empty (GitHub passes no secrets to workflows that run for pull requests from forks)"
     )
     assert out.startswith("::error title=holdout::the key is empty")
+
+
+JEST = (
+    'const { refund } = require("../../src/refund");\n\n'
+    'test("refund rounds half cents down in zanzibar fails", () => {\n'
+    "  expect(refund(10.005)).toBe(10); // expected 10.01 to be 10 in zanzibar\n});\n\n"
+    'test("refund keeps the currency", () => {\n'
+    '  expect(refund(1).currency).toBe("EUR"); // expected EUR\n});\n'
+)
+GO = (
+    'package refund\n\nimport "testing"\n\n'
+    "func TestRefundRoundsDownInZanzibarFails(t *testing.T) {}\n\n"
+    "func TestRefundKeepsTheCurrency(t *testing.T) {}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("runner", "files"),
+    [
+        ("jest", {"refund.test.js": JEST, "zanzibar.test.js": "syntax error"}),
+        ("go", {"refund/refund_test.go": GO, "zanzibar/z_test.go": "build error zanzibar"}),
+    ],
+)
+def test_jest_and_go_test_are_counted_per_test(repo, capfd, fake_age, tmp_path, runner, files):
+    recipient, key = fake_age()
+    script = shlex.quote(str(HERE / f"fake_{runner}.py"))
+    command = f"{PYTHON} {script} test ./..." if runner == "go" else f"{PYTHON} {script} --ci"
+    sealed(repo, capfd, recipient, files, command=command, runner=runner)
+    code, out, err = holdout(capfd, "run", "--key-file", key, "tests/acceptance")
+    assert code == 1
+    lines = out.splitlines()
+    assert lines[-2] == "holdout: Hidden tests: 1 passed, 2 failed, 0 skipped."
+    for word in ("zanzibar", "refund", "currency", "expected", "got"):
+        assert word not in (out + err).lower()
+    assert leaks(tmp_path) == []
+    # IDs do not depend on where the temporary checkout was.
+    assert (
+        holdout(capfd, "run", "--key-file", key, "tests/acceptance")[1].splitlines()[-1]
+        == lines[-1]
+    )
+    assert clean(repo)
+
+
+def test_go_output_that_is_not_an_event_is_skipped():
+    events = [
+        "42",
+        "null",
+        '"text"',
+        "[]",
+        "FAIL\texample.com/m [setup failed]",
+        '{"Action": "pass", "Package": "p", "Test": "TestA"}',
+        '{"Action": "fail", "Package": "q"}',
+    ]
+    assert cli.go_cases("\n".join(events).encode()) == [("passed", "p\0TestA"), ("failed", "q")]
