@@ -1,0 +1,70 @@
+name: age
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The tests that also run with the real age, which are skipped where it is not installed.
+  tests:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: '3.13'
+      - run: |
+          bash scripts/install-age.sh "$RUNNER_TEMP/age"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+      - run: uv sync --locked
+      - run: uv run --locked pytest -q
+        env:
+          HOLDOUT_REQUIRE_AGE: '1'
+
+  # Seals a test with a throwaway key and runs it through the action itself.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - id: seal
+        run: |
+          bash scripts/install-age.sh "$RUNNER_TEMP/age"
+          key="$RUNNER_TEMP/age/key.txt"
+          "$RUNNER_TEMP/age/age-keygen" -o "$key" 2>/dev/null
+          # The runner shows a step's inputs in the log, and only secrets are masked there.
+          while IFS= read -r line; do echo "::add-mask::$line"; done < "$key"
+          mkdir smoke
+          printf 'def test_sealed():\n    assert 1 + 1 == 2\n' > smoke/test_sealed.py
+          PATH="$RUNNER_TEMP/age:$PATH" uv run --locked holdout seal smoke \
+            --recipient "$("$RUNNER_TEMP/age/age-keygen" -y "$key")" \
+            --command "uv run --locked pytest -q smoke"
+          git add smoke
+          git -c user.name=ci -c user.email=ci@example.invalid commit -q -m "Seal a test"
+          { echo 'key<<END_OF_KEY'; cat "$key"; echo END_OF_KEY; } >> "$GITHUB_OUTPUT"
+      - id: holdout
+        uses: ./
+        with:
+          folder: smoke
+          key: ${{ steps.seal.outputs.key }}
+          base: ''
+      - env:
+          RESULT: ${{ steps.holdout.outputs.result }}/${{ steps.holdout.outputs.passed }}
+        run: test "$RESULT" = passed/1
