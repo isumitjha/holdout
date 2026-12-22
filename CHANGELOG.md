@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - `holdout seal --share FRACTION` seals a random share of a folder's test files and leaves the rest of the folder visible. Files that are not tests always stay, the split is kept when the folder is sealed again, and in CI only the sealed tests run and are counted.

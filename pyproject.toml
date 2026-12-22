@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "isumitjha-holdout"
-version = "0.1.0"
+version = "0.2.0"
 description = "Acceptance tests sealed with age that only CI can read, so coding agents cannot see or game them"
 readme = "README.md"
 requires-python = ">=3.13"
